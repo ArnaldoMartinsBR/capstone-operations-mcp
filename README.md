@@ -76,6 +76,7 @@ Questions to try:
 - `Show the operational KPIs.`
 - `Look up work order WO101 and explain its current status.`
 - `Check work order WO103, retrieve operational KPIs, and look for relevant GitHub issues in octocat/Hello-World.`
+- `Check work order WO102 and, using the documentation of the modelcontextprotocol/python-sdk repository, explain how an MCP client connects to a server over STDIO.` (uses the local and the remote server in one answer)
 
 **Jaeger (optional).** Start it **before** the assistant, with one of these, and open <http://localhost:16686> (service `operations-mcp-assistant`):
 
