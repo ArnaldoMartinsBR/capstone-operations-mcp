@@ -1,7 +1,9 @@
-# Operations Assistant (same versions as the course lab, plus truststore)
+# Operations Assistant (course lab versions, plus truststore and OpenTelemetry)
 mcp==1.30.0
 openai==3.63.0
 python-dotenv==1.2.4
 truststore==0.10.5
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
 # Only for the notebook
 ipykernel

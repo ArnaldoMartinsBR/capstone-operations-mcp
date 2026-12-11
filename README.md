@@ -6,6 +6,7 @@ An **Operations Assistant** that answers questions in plain language by using to
 
 - **A local FastMCP server** (`local_mcp_server.py`) with two tools over `data/work_orders.json`.
 - **Remote MCP servers** over HTTP: **DeepWiki** (public documentation of GitHub repositories, no token) and, optionally, the official **GitHub MCP server** (read-only, needs a token).
+- **OpenTelemetry traces** of every question, printed in the terminal and sent to **Jaeger** when it is running.
 - **An MCP client and agent loop** (`main.py`) that discovers the tools, offers them to the OpenAI Responses API as functions, runs the ones the model asks for, and prints one answer with an execution summary.
 
 ```
@@ -41,8 +42,8 @@ question -> main.py (MCP client + agent loop) <-> OpenAI Responses API
 | Configuration from `.env` | `main.py`, `.env.example` |
 | Local **and** remote MCP servers, automatic discovery, conversion to OpenAI functions | `configure_servers`, `discover`, `Tool.as_openai` |
 | Multi-step tool-calling workflow and final answer | `_agent_loop` (limit: 8 rounds) |
-| Error handling, logging, monitoring, execution summaries | Log lines, summary after each answer, `logs/runs.jsonl` |
-| End-to-end demonstration | Notebook, sections 5 to 8 |
+| Error handling, logging, monitoring, execution summaries | Log lines, OpenTelemetry traces, summary after each answer, `logs/runs.jsonl` |
+| End-to-end, transparent demonstration | Notebook, sections 5 to 9 |
 
 ## Run it (Windows, PowerShell)
 
@@ -76,6 +77,15 @@ Questions to try:
 - `Look up work order WO101 and explain its current status.`
 - `Check work order WO103, retrieve operational KPIs, and look for relevant GitHub issues in octocat/Hello-World.`
 
+**Jaeger (optional).** Start it **before** the assistant, with one of these, and open <http://localhost:16686> (service `operations-mcp-assistant`):
+
+- Docker: `docker run --rm -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:latest`
+- No Docker: download Jaeger v2 for Windows from <https://www.jaegertracing.io/download/> and run `.\jaeger.exe` in another terminal.
+
+Each question is one trace: `ask_assistant` at the top, with one `model round N` per model call and one `tool NAME [SOURCE]` per tool call. Without Jaeger, the same tree is still printed after each answer.
+
+![A trace in Jaeger: two model rounds, one local tool and one remote tool](images/jaeger_trace.png)
+
 **GitHub (optional).** Create a *fine-grained* token with **read-only** access to public repositories and put it in `GITHUB_TOKEN`. Without it, the assistant works and says that GitHub could not be consulted.
 
 **MCP Inspector (optional, needs Node.js).** `npx @modelcontextprotocol/inspector .\.venv\Scripts\python.exe local_mcp_server.py`
@@ -87,6 +97,7 @@ Questions to try:
 - **Allowed tools are filtered.** From GitHub, only names that start with `get_`, `list_` or `search_` and contain no write word; from DeepWiki, a fixed list.
 - **Secrets stay in the client.** The local server starts with a minimal environment and never sees the API key or the token.
 - **"In Progress" is counted.** The KPIs separate completed, in progress and pending, so the parts add up to the total.
+- **Traces always on.** Spans go to memory, so the tree can be printed anywhere, and to Jaeger only when it is listening. They contain the question, the answer and the tool arguments and results, but no keys.
 - **Grounding check in code.** Each work order ID in an answer must appear in a tool result; otherwise the summary shows a warning.
 
 ## Limits
@@ -102,4 +113,5 @@ Questions to try:
 | `OPENAI_API_KEY is missing` | Create `.env` (step 3) |
 | `CERTIFICATE_VERIFY_FAILED` | Antivirus or proxy inspects HTTPS. `truststore` (in `requirements.txt`) solves it |
 | `no answer after 30 s` on a remote server | Network, antivirus or proxy is blocking streaming. The other servers still work |
+| `Jaeger: off` | Start Jaeger first, then run the assistant again |
 | `No module named 'mcp.server.fastmcp'` | A newer `mcp` is active. Use this project's `.venv` |

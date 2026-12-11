@@ -5,7 +5,7 @@ main.py - Operations Assistant: an MCP client (host) driven by the OpenAI Respon
   2. Connect to the LOCAL MCP server (STDIO) and to the REMOTE ones (Streamable HTTP)
   3. Discover their tools and convert them into OpenAI function tools
   4. Loop: the model asks for tools -> we run them on the right server -> results go back
-  5. Print the final answer and an execution summary
+  5. Print the final answer, the OpenTelemetry trace and an execution summary
 
 Usage
   python main.py                          interactive
@@ -19,11 +19,13 @@ import json
 import logging
 import os
 import re
+import socket
 import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 try:  # Use the Windows certificate store: needed when antivirus/proxy inspects HTTPS
     import truststore
@@ -36,6 +38,13 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 from openai import APIConnectionError, APIError, AsyncOpenAI, AuthenticationError
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import Status, StatusCode
 
 BASE_DIR = Path(__file__).resolve().parent
 LOG_FILE = BASE_DIR / "logs" / "runs.jsonl"
@@ -65,6 +74,54 @@ def is_read_only_name(name: str) -> bool:
 def setting(name: str, default: str = "") -> str:
     value = os.getenv(name, default).strip()
     return "" if value.lower().startswith("your_") else value   # template placeholders count as empty
+
+
+# --- Tracing (OpenTelemetry) -------------------------------------------------
+# One trace per question: a root span, one child span per model call and per tool call.
+tracer = trace.get_tracer("operations-assistant")
+span_memory = InMemorySpanExporter()   # always on: lets the program print the trace itself
+tracing = {"jaeger": False, "provider": None}
+
+
+def setup_tracing():
+    provider = TracerProvider(resource=Resource.create(
+        {"service.name": setting("OTEL_SERVICE_NAME", "operations-mcp-assistant")}))
+    provider.add_span_processor(SimpleSpanProcessor(span_memory))
+    endpoint = setting("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318").rstrip("/")
+    url = urlparse(endpoint)
+    try:   # send to Jaeger only if it is listening
+        socket.create_connection((url.hostname, url.port or 4318), 1).close()
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{endpoint}/v1/traces")))
+        tracing["jaeger"] = True
+    except OSError:
+        pass
+    trace.set_tracer_provider(provider)
+    tracing["provider"] = provider
+
+
+def stop_tracing():
+    if tracing["provider"]:
+        tracing["provider"].shutdown()   # sends the last spans
+        tracing["provider"] = None
+
+
+def print_trace(trace_id: int):
+    spans = [x for x in span_memory.get_finished_spans() if x.context.trace_id == trace_id]
+    children: dict = {}
+    for x in sorted(spans, key=lambda x: x.start_time):
+        children.setdefault(x.parent.span_id if x.parent else None, []).append(x)
+
+    def show(parent, level):
+        for x in children.get(parent, []):
+            mark = "  ERROR" if x.status.status_code is StatusCode.ERROR else ""
+            print(f"  {'   ' * level}{x.name}  {(x.end_time - x.start_time) / 1e6:.0f} ms{mark}")
+            show(x.context.span_id, level + 1)
+
+    print("\n--- Trace (OpenTelemetry) ---")
+    show(None, 0)
+    print(f"  trace id: {trace_id:032x}")
+    print(f"  Jaeger:   http://localhost:16686/trace/{trace_id:032x}" if tracing["jaeger"]
+          else "  Jaeger:   off (not running when the program started)")
 
 
 # --- MCP connections --------------------------------------------------------
@@ -240,7 +297,8 @@ def build_instructions(servers: list[Server]) -> str:
     for s in servers:
         if not s.session:
             lines.append(f"NOTE: the {s.tag} source is NOT available now ({s.status}). "
-                         "If the question needs it, say that it could not be consulted.")
+                         "If the question needs it, you MUST say in the answer that it could not be consulted, "
+                         "and not replace it with another source.")
     return "\n".join(lines)
 
 
@@ -257,12 +315,19 @@ class Run:
     completed: bool = False
     unsupported_ids: list[str] = field(default_factory=list)
     seconds: float = 0.0
+    trace_id: str = ""
 
 
 async def ask(client: AsyncOpenAI, model: str, question: str, tools: dict[str, Tool], instructions: str) -> Run:
     run, start = Run(question), time.perf_counter()
     log.info("Agent received user request.")
-    await _agent_loop(client, model, run, tools, instructions)
+    with tracer.start_as_current_span("ask_assistant", attributes={"question": question, "model": model}) as span:
+        run.trace_id = f"{span.get_span_context().trace_id:032x}"
+        await _agent_loop(client, model, run, tools, instructions)
+        span.set_attributes({"answer": run.answer, "rounds": run.rounds, "tools.invoked": len(run.calls),
+                             "tools.failed": sum(not c["ok"] for c in run.calls)})
+        if not run.completed:
+            span.set_status(Status(StatusCode.ERROR, run.answer[:200]))
     # Grounding check done by code, not by the model: each ID in the answer must be in a tool result.
     cited = set(re.findall(r"\bWO\d{3,6}\b", run.answer.upper()))
     run.unsupported_ids = sorted(cited - set(re.findall(r"\bWO\d{3,6}\b", run.evidence.upper())))
@@ -277,8 +342,15 @@ async def _agent_loop(client, model, run: Run, tools, instructions) -> None:
     for run.rounds in range(1, MAX_TOOL_ROUNDS + 1):
         log.info("Asking OpenAI Responses API (round %d)...", run.rounds)
         try:
-            response = await client.responses.create(
-                model=model, instructions=instructions, input=items, tools=functions)
+            with tracer.start_as_current_span(f"model round {run.rounds}", attributes={
+                    "gen_ai.operation.name": "chat", "gen_ai.request.model": model}) as span:
+                response = await client.responses.create(
+                    model=model, instructions=instructions, input=items, tools=functions)
+                if response.usage:
+                    span.set_attributes({"gen_ai.usage.input_tokens": response.usage.input_tokens,
+                                         "gen_ai.usage.output_tokens": response.usage.output_tokens})
+                span.set_attribute("tools.requested",
+                                   [i.name for i in response.output if i.type == "function_call"])
         except AuthenticationError:
             run.answer = "OpenAI rejected the API key. Check OPENAI_API_KEY in .env."
             return
@@ -306,8 +378,13 @@ async def _agent_loop(client, model, run: Run, tools, instructions) -> None:
             source = tool.server.tag if tool else "NOT ALLOWED"
             log.info("Tool invocation started: %s [%s] %s", call.name, source, call.arguments)
             t0 = time.perf_counter()
-            ok, output = (await call_tool(tool, call.arguments) if tool
-                          else (False, f"Unknown or blocked tool: {call.name}"))
+            with tracer.start_as_current_span(f"tool {call.name} [{source}]", attributes={
+                    "gen_ai.tool.name": call.name, "mcp.server": source, "tool.arguments": call.arguments}) as span:
+                ok, output = (await call_tool(tool, call.arguments) if tool
+                              else (False, f"Unknown or blocked tool: {call.name}"))
+                span.set_attribute("tool.result", output[:1000])
+                if not ok:
+                    span.set_status(Status(StatusCode.ERROR, output[:200]))
             ms = round((time.perf_counter() - t0) * 1000)
             if ok:
                 run.evidence += "\n" + output
@@ -325,7 +402,8 @@ def print_status(servers, tools, model):
     print("\n" + "=" * 64 + "\n  Operations Assistant\n" + "=" * 64)
     for s in servers:
         print(f"  {s.tag:<7} {s.status}" + (f" | tools: {s.discovered}, allowed: {s.allowed}" if s.session else ""))
-    print(f"  OPENAI  model: {model}\n" + "=" * 64)
+    print(f"  OPENAI  model: {model}")
+    print(f"  TRACES  OpenTelemetry on | Jaeger: {'on' if tracing['jaeger'] else 'off'}\n" + "=" * 64)
     print("Available tools:")
     for t in tools.values():
         print(f"  [{t.server.tag:<6}] {t.name} - {t.description.strip().splitlines()[0][:70]}")
@@ -333,7 +411,7 @@ def print_status(servers, tools, model):
 
 def print_run(run: Run, servers):
     if run.unsupported_ids:
-        grounding = "WARNING, IDs not returned by any tool: " + ", ".join(run.unsupported_ids)
+        grounding = "WARNING, IDs not confirmed by any tool: " + ", ".join(run.unsupported_ids)
     elif re.search(r"\bWO\d{3}", run.answer.upper()):
         grounding = "every work order ID came from a tool"
     else:
@@ -341,6 +419,7 @@ def print_run(run: Run, servers):
     ok = sum(c["ok"] for c in run.calls)
 
     print("\n--- Answer ---\n" + run.answer)
+    print_trace(int(run.trace_id, 16))
     print("\n--- Execution summary ---")
     print(f"  Tools discovered:     {sum(s.discovered for s in servers)}")
     print(f"  Tools invoked:        {len(run.calls)}")
@@ -378,6 +457,7 @@ async def main() -> int:
         print("Configuration problem: OPENAI_API_KEY is missing. Copy .env.example to .env and add your key.")
         return 2
 
+    setup_tracing()
     servers = configure_servers()
     all_ok = True
     try:
@@ -420,7 +500,10 @@ async def main() -> int:
 
 
 async def main_and_exit() -> int:
-    code = await main()
+    try:
+        code = await main()
+    finally:
+        await asyncio.to_thread(stop_tracing)
     sys.stdout.flush()
     if any(t is not asyncio.current_task() and not t.done() for t in asyncio.all_tasks()):
         os._exit(code)   # a remote server never finished closing: do not wait for it
