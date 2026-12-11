@@ -1,0 +1,37 @@
+{
+  "WO101": {
+    "description": "Equipment maintenance",
+    "priority": "High",
+    "status": "Pending",
+    "assigned_team": "Maintenance Team A",
+    "resolution_time_hours": null
+  },
+  "WO102": {
+    "description": "Network inspection",
+    "priority": "Medium",
+    "status": "Completed",
+    "assigned_team": "IT Team",
+    "resolution_time_hours": 4.5
+  },
+  "WO103": {
+    "description": "Generator repair",
+    "priority": "High",
+    "status": "In Progress",
+    "assigned_team": "Maintenance Team B",
+    "resolution_time_hours": null
+  },
+  "WO104": {
+    "description": "Safety inspection",
+    "priority": "Low",
+    "status": "Completed",
+    "assigned_team": "Safety Team",
+    "resolution_time_hours": 2.0
+  },
+  "WO105": {
+    "description": "Pump maintenance",
+    "priority": "Medium",
+    "status": "Pending",
+    "assigned_team": "Maintenance Team A",
+    "resolution_time_hours": null
+  }
+}

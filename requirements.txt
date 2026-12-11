@@ -1,0 +1,7 @@
+# Operations Assistant (same versions as the course lab, plus truststore)
+mcp==1.30.0
+openai==3.63.0
+python-dotenv==1.2.4
+truststore==0.10.5
+# Only for the notebook
+ipykernel
